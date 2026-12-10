@@ -89,7 +89,11 @@ baseline <- master %>%
     age_ici, male,
     Race = case_when(Race1 == "White" ~ "White", Race1 == "Black" ~ "Black",
                      Race1 == "Asian" ~ "Asian", TRUE ~ "Other/Unknown"),
-    dm, htn, eGFR_CRE_baseline,
+    ## Diagnosis-derived comorbidities: date-guarded on/before ICI in the master (clean).
+    dm, htn, cad, cirrhosis, eGFR_CRE_baseline,
+    ## Co-administered chemo (+/-30 d of ICI), for the nephrotoxic-chemo composite.
+    Bevacizumab, Cisplatin, Carboplatin, Pemetrexed, Gemcitabine, Cetuximab, Trastuzumab,
+    ICI_Name, cancer_type,
     ## Precomputed CKD-composite components (Kavita definition; see make_ckd_composite).
     ckd_incidence, ckd_incidence_date, ckd_progression, ckd_progression_date,
     eskd_defination_1, eskd_defination_1_date, esrd_kt_after_ici, esrd_kt_after_ici_date
@@ -97,44 +101,58 @@ baseline <- master %>%
 ```
 
 ```{r}
-#| label: ppi-exposure
-## PPI dispensings. `<=` (baseline) and `>` (initiation) are complementary, so a
-## new-user can never also be counted as an initiator.
-med <- cached("med_ppi", {
+#| label: med-all
+## ONE read of the Med extract, filtered to every drug class we need (PPI,
+## steroid, ACE/ARB, diuretic, statin). Replaces the master's ace_arb/diu/statins
+## columns, which are the bug-A4 "ever in extract" flags; re-deriving with the
+## date guard moves 833 / 1,691 / 893 patients respectively (steroids: 0).
+MED_ALL <- c(PPI_NAMES, STEROID_NAMES, ACE_ARB_NAMES, DIURETIC_NAMES, STATIN_NAMES)
+med <- cached("med_all", {
   m <- data.table::fread(rpdr("Med"), sep = "|", quote = "", fill = TRUE,
                          showProgress = FALSE,
                          select = c("EMPI", "Medication_Date", "Medication"))
   m[, Medication_Date := to_date(Medication_Date, "%m/%d/%Y")]
   m[, EMPI := as.character(EMPI)]
-  m[grepl(name_regex(PPI_NAMES), Medication, ignore.case = TRUE)][]
+  m[grepl(name_regex(MED_ALL), Medication, ignore.case = TRUE)][]
 })
 master_med <- med %>% inner_join(baseline %>% select(EMPI, ICI_Dose_Date), by = "EMPI")
 
+## Time-varying exposures: first PPI and first systemic steroid after ICI.
 ppi_pre  <- med_baseline(master_med, PPI_NAMES)                       # PPI on/before ICI
-ppi_post <- med_first_after(master_med, PPI_NAMES) %>%               # first PPI after ICI
+ppi_post <- med_first_after(master_med, PPI_NAMES) %>%
   rename(ppi_first_post_date = first_date)
+ster_post <- med_first_after_excl(master_med, STEROID_NAMES, STEROID_EXCLUDE) %>%
+  rename(ster_first_post_date = first_date)
+
+## Baseline (on/before ICI) medication flags, date-guarded.
+base_meds <- tibble(EMPI = baseline$EMPI) %>%
+  mutate(
+    ace_arb  = as.integer(EMPI %in% med_baseline_class(master_med, ACE_ARB_NAMES)$EMPI),
+    diu      = as.integer(EMPI %in% med_baseline_class(master_med, DIURETIC_NAMES)$EMPI),
+    statins  = as.integer(EMPI %in% med_baseline_class(master_med, STATIN_NAMES)$EMPI),
+    steroids = as.integer(EMPI %in% med_baseline_class(master_med, STEROID_NAMES,
+                                                       STEROID_EXCLUDE)$EMPI)
+  )
 ```
 
 ```{r}
-#| label: steroid-exposure
-## Systemic steroids are the key time-varying confounder: in ICI patients they
-## are started to treat immune-related adverse events (including interstitial
-## nephritis), and a PPI is routinely co-prescribed alongside them. Without this
-## term the PPI coefficient absorbs the steroid indication.
-med_ster <- cached("med_steroid", {
-  m <- data.table::fread(rpdr("Med"), sep = "|", quote = "", fill = TRUE,
-                         showProgress = FALSE,
-                         select = c("EMPI", "Medication_Date", "Medication"))
-  m[, Medication_Date := to_date(Medication_Date, "%m/%d/%Y")]
-  m[, EMPI := as.character(EMPI)]
-  m[grepl(name_regex(STEROID_NAMES), Medication, ignore.case = TRUE) &
-    !grepl(name_regex(STEROID_EXCLUDE), Medication, ignore.case = TRUE)][]
+#| label: smoking-baseline
+## Smoking from RPDR Dia, restricted to diagnoses ON OR BEFORE ICI. The master's
+## `smoking` column has NO date restriction (it is "ever smoking"); the baseline
+## version moves 1,362 patients. The 3.1 GB Dia file is grep-prefiltered to
+## smoking rows before it is read.
+dia_smk <- cached("dia_smoking", {
+  cmd <- sprintf("grep -i -E 'smok|tobacco|cigarette|nicotine' %s", shQuote(rpdr("Dia")))
+  d <- data.table::fread(cmd = cmd, sep = "|", quote = "", fill = TRUE, header = FALSE,
+                         showProgress = FALSE, select = c(1, 5, 6),
+                         col.names = c("EMPI", "Date", "Diagnosis_Name"))
+  d[, `:=`(EMPI = as.character(EMPI), Date = to_date(Date, "%m/%d/%Y"))]
+  d[grepl(SMOKING_DX, Diagnosis_Name, ignore.case = TRUE)][]
 })
-
-ster_post <- med_ster %>%
+base_smk <- dia_smk %>%
   inner_join(baseline %>% select(EMPI, ICI_Dose_Date), by = "EMPI") %>%
-  med_first_after_excl(STEROID_NAMES, STEROID_EXCLUDE) %>%
-  rename(ster_first_post_date = first_date)
+  filter(!is.na(Date), Date <= ICI_Dose_Date) %>%
+  distinct(EMPI) %>% pull(EMPI)
 ```
 
 ```{r}
@@ -216,6 +234,53 @@ QC$ckd_components <- tibble(
 
 ---
 
+# 3c Baseline covariate set (full adjustment)
+
+The adjustment set used for every model: age, sex, race, diabetes, hypertension,
+CAD, cirrhosis, ACE-I/ARB, diuretic, steroids, statins, smoking, concurrent
+nephrotoxic chemotherapy, baseline eGFR, ICI class, and cancer group. Medication
+and smoking flags are the **baseline (on/before ICI)** versions derived above;
+nephrotoxic chemo, ICI class and cancer group are derived here.
+
+```{r}
+#| label: baseline-covariates
+coh <- coh %>%
+  left_join(base_meds, by = "EMPI") %>%
+  mutate(
+    smoking = as.integer(EMPI %in% base_smk),
+    ## Concurrent nephrotoxic chemo = any of the 7 agents within +/-30 d of ICI
+    ## (ICI-CKD definition; VEGF-TKI is kept separate there and is not included).
+    nephrotoxic_chemo = as.integer(
+      rowSums(across(c(Bevacizumab, Cisplatin, Carboplatin, Pemetrexed,
+                       Gemcitabine, Cetuximab, Trastuzumab)) == 1, na.rm = TRUE) > 0),
+    cad = coalesce(cad, 0L), cirrhosis = coalesce(cirrhosis, 0L),
+    ## ICI class from ICI_Name; 64 unmapped names become an explicit level so
+    ## coxph does not silently drop them.
+    ICI_Class = factor(case_when(
+      tolower(ICI_Name) %in% c("pembrolizumab","nivolumab","cemiplimab","dostarlimab") ~ "PD1",
+      tolower(ICI_Name) %in% c("atezolizumab","avelumab","durvalumab")                 ~ "PDL1",
+      tolower(ICI_Name) == "ipilimumab"                                                ~ "CTLA4",
+      tolower(ICI_Name) == "ipilimumab and nivolumab"                                   ~ "Combination",
+      TRUE                                                                              ~ "Other/Unknown"),
+      levels = c("PD1","PDL1","CTLA4","Combination","Other/Unknown")),
+    ## Cancer group: 6 levels (collapses 11 raw cancer_type levels; the raw
+    ## `endocrine` cell is n=2, below the small-cell threshold).
+    cancer_group = factor(case_when(
+      cancer_type %in% c("gi","gu","gyn","thoracic") ~ cancer_type,
+      cancer_type == "cutaneous / melanoma"          ~ "cutaneous",
+      TRUE                                            ~ "other"),
+      levels = c("thoracic","cutaneous","gi","gu","gyn","other")),
+    Race = factor(Race, levels = c("White","Black","Asian","Other/Unknown"))
+  )
+
+## The adjustment set, referenced by every downstream model.
+ADJ_VARS <- c("age_ici","male","Race","dm","htn","cad","cirrhosis","ace_arb","diu",
+              "steroids","statins","smoking","nephrotoxic_chemo","eGFR_CRE_baseline",
+              "ICI_Class","cancer_group")
+```
+
+---
+
 # 4 Follow-up & time-varying exposure
 
 ```{r}
@@ -252,6 +317,21 @@ if (any(is.na(pt$eGFR_CRE_baseline)))
   pt$eGFR_CRE_baseline[is.na(pt$eGFR_CRE_baseline)] <-
     median(pt$eGFR_CRE_baseline, na.rm = TRUE)
 
+## Competing-risk status/time with DEATH as the competing event (capped at the
+## horizon). status 0=censored, 1=outcome, 2=death. These drive the Fine-Gray
+## and competing-risk CIF; death is ascertained via the death date, so it is a
+## competing event rather than censoring (contrast the cause-specific fu_days).
+cr_aki <- make_competing_risk(pt$aki_days, pt$death_days, pt$last_cre_days, CFG$HORIZON)
+cr_ckd <- make_competing_risk(pt$ckd_days, pt$death_days, pt$last_cre_days, CFG$HORIZON)
+pt$status_aki <- cr_aki$status; pt$time_aki <- cr_aki$time
+pt$status_ckd <- cr_ckd$status; pt$time_ckd <- cr_ckd$time
+
+QC$competing <- tibble(
+  outcome = c("AKI", "CKD composite"),
+  censored = c(sum(cr_aki$status == 0), sum(cr_ckd$status == 0)),
+  event    = c(sum(cr_aki$status == 1), sum(cr_ckd$status == 1)),
+  death    = c(sum(cr_aki$status == 2), sum(cr_ckd$status == 2)))
+
 QC$cohort <- tibble(
   n            = nrow(pt),
   ppi_initiators = sum(pt$ppi_initiator),
@@ -275,8 +355,7 @@ QC$steroid <- pt %>%
 ## One row per exposure interval: unexposed (0 -> ppi_day) then exposed
 ## (ppi_day -> end). Surv(tstart, tstop, event) ~ ppi.
 cp <- build_cp_ppi(
-  pt %>% transmute(id = EMPI, fu_days, ev, ppi_day,
-                   age_ici, male, Race, dm, htn, eGFR_CRE_baseline)
+  pt %>% select(id = EMPI, fu_days, ev, ppi_day, all_of(ADJ_VARS))
 )
 
 ## Person-time and crude rate by exposure state.
@@ -295,8 +374,8 @@ stopifnot(dplyr::n_distinct(cp$id) == nrow(pt), sum(cp$event) == sum(pt$ev))
 #| label: counting-process-ckd
 ## Same time-varying PPI split, against the CKD-composite follow-up clock.
 cp_ckd <- build_cp_ppi(
-  pt %>% transmute(id = EMPI, fu_days = fu_ckd, ev = ev_ckd, ppi_day,
-                   age_ici, male, Race, dm, htn, eGFR_CRE_baseline)
+  pt %>% transmute(id = EMPI, fu_days = fu_ckd, ev = ev_ckd, ppi_day) %>%
+    bind_cols(dplyr::select(pt, all_of(ADJ_VARS)))
 )
 
 QC$cohort_ckd <- tibble(
@@ -324,10 +403,11 @@ stopifnot(dplyr::n_distinct(cp_ckd$id) == nrow(pt), sum(cp_ckd$event) == sum(pt$
 
 ```{r}
 #| label: save
-saveRDS(pt,      cpath("pt"))      # patient-level (holds EMPI: local only)
-saveRDS(cp,      cpath("cp"))      # counting-process frame -- AKI outcome
-saveRDS(cp_ckd,  cpath("cp_ckd"))  # counting-process frame -- CKD composite
-saveRDS(CFG,     cpath("cfg"))
+saveRDS(pt,       cpath("pt"))       # patient-level (holds EMPI: local only)
+saveRDS(cp,       cpath("cp"))       # counting-process frame -- AKI (cause-specific)
+saveRDS(cp_ckd,   cpath("cp_ckd"))   # counting-process frame -- CKD composite
+saveRDS(ADJ_VARS, cpath("adj_vars")) # the adjustment set, for analysis.qmd
+saveRDS(CFG,      cpath("cfg"))
 
 walk_ok <- vapply(QC, function(x) if (is.data.frame(x)) { assert_no_phi(x); TRUE } else TRUE,
                   logical(1))
@@ -355,4 +435,5 @@ knitr::kable(QC$person_time,  caption = "Person-time and crude AKI rate by time-
 knitr::kable(QC$ckd_components, caption = "CKD composite components (Kavita definition), new-user cohort")
 knitr::kable(t(QC$cohort_ckd), caption = "Analytic cohort (CKD composite outcome)")
 knitr::kable(QC$person_time_ckd, caption = "Person-time and crude CKD rate by time-varying PPI state")
+knitr::kable(QC$competing, caption = "Competing-risk breakdown (death as competing event, capped at horizon)")
 ```

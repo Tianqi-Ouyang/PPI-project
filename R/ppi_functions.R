@@ -108,6 +108,37 @@ PPI_NAMES <- c("omeprazole", "Prilosec", "Yosprala", "lansoprazole", "Prevacid",
                "pantoprazole", "Protonix", "esomeprazole", "Nexium", "Vimovo",
                "Zegerid")
 
+## Baseline medication-class name lists (from the ICI-CKD pipeline). Used to
+## re-derive BASELINE (on/before ICI) flags from raw RPDR Med, because the
+## master's ace_arb/diu/statins columns are the bug-A4 "ever in extract" flags
+## (they move by 833 / 1,691 / 893 patients once the date guard is applied).
+ACE_ARB_NAMES <- c("benazepril","lotensin","captopril","capoten","enalapril","vasotech",
+  "epaned","lexxel","fosinopril","monopril","lisinopril","prinvil","zestril","qbrelis",
+  "moexipril","univasc","perindopril","aceon","quinapril","accupril","ramipril","altace",
+  "trandolapril","mavik","azilsartan","edarbi","candesartan","atacand","eprosartan","teveten",
+  "irbesartan","avapro","telmisartan","micardis","valsartan","diovan","losartan","cozaar",
+  "olmesartan","benicar","lotrel","hyzaar")
+DIURETIC_NAMES <- c("bumetanide","bumex","ethacrynic acid","edecrin","furosemide","Lasix",
+  "torsemide","demadex","hydrochlorothiazide","hctz","chlorathiazide","chlorthalidone","diuril",
+  "indapamide","metolazone","aldactone","amiloride","dyazide","eplerenone","maxzide",
+  "spironolactone","triamterene")
+STATIN_NAMES <- c("atorvastatin","Lipitor","simvastatin","Zocor","rosuvastatin","Crestor",
+  "pravastatin","Pravachol","lovastatin","Mevacor","fluvastatin","Lescol","pitavastatin",
+  "Livalo","Vytorin","Caduet")
+SMOKING_DX <- "smoking|tobacco|cigarette|cigarettes|nicotine|smoke"
+
+#' Patients on a medication class ON OR BEFORE ICI (date-guarded baseline flag).
+#' @param med_idx long Med frame already joined to ICI_Dose_Date
+med_baseline_class <- function(med_idx, names, exclude = NULL) {
+  x <- med_idx %>%
+    filter(!is.na(Medication_Date), !is.na(ICI_Dose_Date),
+           Medication_Date <= ICI_Dose_Date,
+           grepl(name_regex(names), Medication, ignore.case = TRUE))
+  if (!is.null(exclude))
+    x <- x %>% filter(!grepl(name_regex(exclude), Medication, ignore.case = TRUE))
+  distinct(x, EMPI)
+}
+
 
 ## ===========================================================================
 ## 4  Rolling prior-window statistic (for KDIGO comparators)
@@ -252,6 +283,30 @@ make_ckd_composite <- function(df) {
       ## No event -> NA (never a 0-day or Inf sentinel leaking into follow-up).
       ckd_days = ifelse(ckd_composite == 1 & is.finite(ckd_days), ckd_days, NA_real_)
     )
+}
+
+
+## ===========================================================================
+## 5c  Competing-risk status/time (death as the competing event)
+## ===========================================================================
+## For a competing-risk analysis (Fine-Gray / CIF), death is an EVENT, not
+## censoring. Death is ascertained through the death date (Kavita convention),
+## so a patient who dies after their last creatinine without the outcome is a
+## competing death -- not censored at the last lab. Capped at the horizon.
+
+#' @return tibble(status, time): status 0=censored, 1=outcome, 2=death; ties -> outcome.
+make_competing_risk <- function(outcome_day, death_day, cens_day, horizon) {
+  out_ok <- !is.na(outcome_day) & outcome_day <= horizon
+  dth_ok <- !is.na(death_day)   & death_day   <= horizon
+  status <- dplyr::case_when(
+    out_ok & (!dth_ok | outcome_day <= death_day)  ~ 1L,   # outcome first (ties -> outcome)
+    dth_ok & (!out_ok | death_day   <  outcome_day) ~ 2L,  # death first
+    TRUE ~ 0L)
+  time <- dplyr::case_when(
+    status == 1L ~ as.numeric(outcome_day),
+    status == 2L ~ as.numeric(death_day),
+    TRUE         ~ pmin(cens_day, horizon, na.rm = TRUE))
+  tibble::tibble(status = status, time = time)
 }
 
 

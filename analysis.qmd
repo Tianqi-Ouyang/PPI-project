@@ -1,8 +1,8 @@
 ---
-title: "PPI → AKI after ICI — Analysis"
-subtitle: "Time-varying Cox model, 730-day horizon"
+title: "PPI → AKI & CKD after ICI  -  Analysis"
+subtitle: "Cause-specific time-varying Cox with death as a competing event, 730-day horizon"
 author: "Tianqi Ouyang"
-date: "`r Sys.Date()`"
+date: "2026-12-10"
 execute:
   eval: true
   echo: true
@@ -25,7 +25,8 @@ suppressPackageStartupMessages({
   library(gtsummary); library(ggplot2); library(knitr)
 })
 source("R/ppi_functions.R")
-have <- all(file.exists(file.path("cache", paste0(c("qc","pt","cp","cp_ckd","cfg"), ".rds"))))
+need <- c("qc","pt","cp","cp_ckd","adj_vars","cfg")
+have <- all(file.exists(file.path("cache", paste0(need, ".rds"))))
 ```
 
 ```{r}
@@ -36,17 +37,45 @@ QC     <- readRDS("cache/qc.rds")
 pt     <- readRDS("cache/pt.rds")
 cp     <- readRDS("cache/cp.rds")
 cp_ckd <- readRDS("cache/cp_ckd.rds")
+ADJ    <- readRDS("cache/adj_vars.rds")
 CFG    <- readRDS("cache/cfg.rds")
 
-## Human-readable factor labels used by both tables. dm/htn/male are stored 0/1.
-label_covars <- function(df) {
-  df %>% mutate(
-    Sex          = factor(if_else(male == 1, "Male", "Female"), c("Female", "Male")),
-    Race         = factor(Race, c("White", "Black", "Asian", "Other/Unknown")),
-    Diabetes     = factor(if_else(dm == 1, "Yes", "No"), c("No", "Yes")),
-    Hypertension = factor(if_else(htn == 1, "Yes", "No"), c("No", "Yes"))
-  )
+ADJ_RHS <- paste(ADJ, collapse = " + ")
+pfmt <- function(p) ifelse(p < .001, "<0.001", sprintf("%.3f", p))
+
+## ---- Cause-specific time-varying Cox (PPI switches on at initiation; day 0 =
+## ICI start; death censored = the competing event's cause-specific hazard) ----
+cs_models <- function(cp) list(
+  crude = coxph(Surv(tstart, tstop, event) ~ ppi, data = cp),
+  adj   = coxph(as.formula(paste("Surv(tstart, tstop, event) ~ ppi +", ADJ_RHS)), data = cp))
+
+## Cause-specific Cox for DEATH (same time-varying PPI, competing-risk clock).
+cs_death <- function(status, time) {
+  cpd <- build_cp_ppi(pt %>% transmute(id = EMPI, fu_days = time,
+                                       ev = as.integer(status == 2), ppi_day) %>%
+                      bind_cols(dplyr::select(pt, all_of(ADJ))))
+  coxph(as.formula(paste("Surv(tstart, tstop, event) ~ ppi +", ADJ_RHS)), data = cpd)
 }
+
+## Aalen-Johansen competing-risk cumulative incidence (death competing), overall.
+aj_cif <- function(status, time, lab) {
+  d  <- pt %>% mutate(.t = time, .s = factor(status, 0:2, c("censor", lab, "Death")))
+  sf <- survfit(Surv(.t, .s) ~ 1, data = d)
+  bind_rows(tibble(time = sf$time, cif = sf$pstate[, lab],     state = lab),
+            tibble(time = sf$time, cif = sf$pstate[, "Death"], state = "Death"))
+}
+
+ppi_row <- function(m, lab) broom::tidy(m, exponentiate = TRUE, conf.int = TRUE) %>%
+  filter(term == "ppi") %>%
+  transmute(Model = lab, `HR (95% CI)` = sprintf("%.2f (%.2f-%.2f)", estimate, conf.low, conf.high),
+            p = pfmt(p.value))
+
+LAB <- list(age_ici ~ "Age at ICI start (per year)", male ~ "Male sex", Race ~ "Race",
+  dm ~ "Diabetes", htn ~ "Hypertension", cad ~ "Coronary artery disease",
+  cirrhosis ~ "Cirrhosis", ace_arb ~ "ACE-I / ARB", diu ~ "Diuretic", steroids ~ "Steroids",
+  statins ~ "Statins", smoking ~ "Smoking", nephrotoxic_chemo ~ "Concurrent nephrotoxic chemo",
+  eGFR_CRE_baseline ~ "Baseline eGFR (per mL/min/1.73 m2)", ICI_Class ~ "ICI class",
+  cancer_group ~ "Cancer group", ppi ~ "PPI (time-varying)")
 ```
 
 ```{r}
@@ -54,19 +83,17 @@ label_covars <- function(df) {
 #| echo: false
 #| output: asis
 c0 <- QC$cohort
-## Keep this ASCII only. An R cat()/sprintf() under a non-UTF-8 render locale
-## turns any multibyte character (e.g. a middot separator) into a literal
-## "<U+00B7>" in the output, so no such characters are used here.
 cat(sprintf(paste0(
-  "The cohort is **%s** new-user patients. **%s** start a PPI during follow-up ",
-  "and **%s** never do. There are **%s** AKI events over %s person-years; ",
-  "median follow-up is **%s** days.\n\n"),
+  "The cohort is **%s** new-user patients. Every patient is unexposed at ICI ",
+  "start (day 0); PPI status switches on at the first post-ICI fill. **%s** ",
+  "start a PPI during follow-up and **%s** never do. All models adjust for the ",
+  "full baseline covariate set, with medication and smoking flags re-derived as ",
+  "baseline (on/before ICI).\n\n"),
   format(c0$n, big.mark=","), format(c0$ppi_initiators, big.mark=","),
-  format(c0$never_ppi, big.mark=","), format(c0$aki_events, big.mark=","),
-  format(c0$person_years, big.mark=","), c0$median_fu_days))
+  format(c0$never_ppi, big.mark=",")))
 ```
 
-# 1 Cohort
+# 1 Cohort & competing risks  -  2026-12-10
 
 **How the 8,911 analytic cohort is reached:**
 
@@ -76,137 +103,134 @@ cat(sprintf(paste0(
 kable(QC$ledger)
 ```
 
-**Person-time and crude AKI rate by time-varying PPI state:**
+**Competing-risk breakdown (death as the competing event, capped at 730 days):**
 
 ```{r}
-#| label: tbl-person-time
+#| label: tbl-competing
 #| echo: false
-kable(QC$person_time)
+kable(QC$competing)
 ```
 
-# 2 Table 1 — baseline characteristics
+::: {.callout-note}
+## The model
+Cause-specific time-varying Cox: `Surv(tstart, tstop, event) ~ PPI + covariates`,
+with PPI switching from 0 to 1 on the day of the first post-ICI fill. Death is
+the competing event  -  censored for the outcome's cause-specific hazard, and
+modelled separately below so its effect is explicit. A genuinely time-varying
+Fine-Gray is not valid (the subdistribution risk set keeps subjects past death,
+where a time-varying exposure is undefined), so the competing risk is handled
+the cause-specific way and summarised with an Aalen-Johansen cumulative
+incidence.
+:::
 
-Baseline covariates for the whole cohort and by whether the patient starts a PPI
-during follow-up. PPI initiation is **time-varying** in the model; this split is
-descriptive only (it groups patients by an exposure that, for initiators, is
-acquired after baseline). Continuous variables are mean (SD); categorical are
-n (%).
+# 2 Table 1  -  baseline characteristics  -  2026-12-10
 
 ```{r}
 #| label: table1
 #| echo: false
-t1_data <- pt %>%
-  label_covars() %>%
-  transmute(
-    `PPI during follow-up` = factor(if_else(ppi_initiator == 1, "Started PPI", "Never PPI"),
-                                    c("Never PPI", "Started PPI")),
-    `Age at ICI start, years`        = age_ici,
-    Sex, Race, Diabetes, Hypertension,
-    `Baseline eGFR, mL/min/1.73 m2`  = eGFR_CRE_baseline
-  )
+yn <- function(x) factor(if_else(x == 1, "Yes", "No"), c("No", "Yes"))
+t1 <- pt %>% transmute(
+  `PPI during follow-up` = factor(if_else(ppi_initiator == 1, "Started PPI", "Never PPI"),
+                                  c("Never PPI", "Started PPI")),
+  `Age at ICI start, years` = age_ici,
+  Sex = factor(if_else(male == 1, "Male", "Female"), c("Female", "Male")),
+  Race = factor(Race, c("White","Black","Asian","Other/Unknown")),
+  Diabetes = yn(dm), Hypertension = yn(htn), `Coronary artery disease` = yn(cad),
+  Cirrhosis = yn(cirrhosis), `ACE-I / ARB` = yn(ace_arb), Diuretic = yn(diu),
+  Steroids = yn(steroids), Statins = yn(statins), Smoking = yn(smoking),
+  `Concurrent nephrotoxic chemo` = yn(nephrotoxic_chemo),
+  `Baseline eGFR, mL/min/1.73 m2` = eGFR_CRE_baseline,
+  `ICI class` = ICI_Class, `Cancer group` = cancer_group)
 
-tbl_summary(
-  t1_data,
-  by = `PPI during follow-up`,
-  statistic = list(all_continuous() ~ "{mean} ({sd})",
-                   all_categorical() ~ "{n} ({p}%)"),
-  digits = all_continuous() ~ 1
-) %>%
+tbl_summary(t1, by = `PPI during follow-up`,
+            statistic = list(all_continuous() ~ "{mean} ({sd})",
+                             all_categorical() ~ "{n} ({p}%)"),
+            digits = all_continuous() ~ 1) %>%
   add_overall(last = FALSE) %>%
   modify_header(label ~ "**Characteristic**") %>%
-  modify_caption("**Table 1. Baseline characteristics of the 8,911 new-user cohort.**")
+  modify_caption("**Table 1. Baseline characteristics of the 8,911 new-user cohort.** Medication and smoking are baseline (on/before ICI).")
 ```
 
-# 3 Time-varying Cox model
-
-Every patient is unexposed at ICI start and becomes exposed only from the day
-they fill a PPI, so pre-PPI follow-up counts as unexposed person-time. The model
-is `Surv(tstart, tstop, AKI) ~ PPI (+ covariates)`.
+# 3 AKI  -  2026-12-10
 
 ```{r}
-#| label: cox-fit
+#| label: aki-models
 #| echo: false
-cp_lab <- cp %>%
-  label_covars() %>%
-  mutate(PPI = factor(if_else(ppi == 1, "On PPI", "Not on PPI"), c("Not on PPI", "On PPI")))
-
-m_crude <- coxph(Surv(tstart, tstop, event) ~ PPI, data = cp_lab)
-m_adj   <- coxph(Surv(tstart, tstop, event) ~ PPI + age_ici + Sex + Race +
-                   Diabetes + Hypertension + eGFR_CRE_baseline, data = cp_lab)
-
-n_pt <- dplyr::n_distinct(cp_lab$id); n_ev <- sum(cp_lab$event)
+aki     <- cs_models(cp)
+aki_dth <- cs_death(pt$status_aki, pt$time_aki)
 ```
 
-**The PPI effect (On PPI vs Not on PPI), unadjusted and adjusted:**
+## 3.1 Cause-specific time-varying Cox for AKI
+
+PPI is time-varying from day 0; pre-PPI follow-up is unexposed person-time.
 
 ```{r}
-#| label: tbl-ppi-effect
+#| label: tbl-aki-effect
 #| echo: false
-bind_rows(
-  broom::tidy(m_crude, exponentiate = TRUE, conf.int = TRUE) %>%
-    filter(grepl("PPI", term)) %>% mutate(model = "Unadjusted"),
-  broom::tidy(m_adj, exponentiate = TRUE, conf.int = TRUE) %>%
-    filter(grepl("PPI", term)) %>% mutate(model = "Adjusted")
-) %>%
-  transmute(Model = model,
-            `HR for AKI (95% CI)` = sprintf("%.2f (%.2f-%.2f)", estimate, conf.low, conf.high),
-            p = ifelse(p.value < .001, "<0.001", sprintf("%.3f", p.value))) %>%
-  kable()
+bind_rows(ppi_row(aki$crude, "Unadjusted"), ppi_row(aki$adj, "Adjusted")) %>%
+  rename(`Cause-specific HR for AKI (95% CI)` = `HR (95% CI)`) %>% kable()
 ```
 
-Full adjusted model — every covariate:
+**Full adjusted model  -  every covariate:**
 
 ```{r}
-#| label: tbl-cox-full
+#| label: tbl-aki-full
 #| echo: false
-tbl_regression(m_adj, exponentiate = TRUE,
-               label = list(age_ici ~ "Age at ICI start (per year)",
-                            eGFR_CRE_baseline ~ "Baseline eGFR (per mL/min/1.73 m2)")) %>%
+tbl_regression(aki$adj, exponentiate = TRUE, label = LAB) %>%
   modify_header(estimate ~ "**HR**") %>%
-  modify_caption(sprintf(
-    "**Table 2. Multivariable time-varying Cox model for AKI.** %s patients, %s AKI events over %s person-years.",
-    format(n_pt, big.mark = ","), format(n_ev, big.mark = ","),
-    format(QC$cohort$person_years, big.mark = ",")))
+  modify_caption(sprintf("**Table 2. Cause-specific time-varying Cox for AKI.** %s AKI events.",
+                         format(sum(cp$event), big.mark=",")))
 ```
 
 ```{r}
-#| label: ph-check
+#| label: aki-ph
 #| echo: false
 #| output: asis
-z  <- cox.zph(m_adj)
-zt <- as.data.frame(z$table)["PPI", , drop = FALSE]
-cat(sprintf("_Proportional-hazards check for the PPI term (cox.zph): p = %s._\n\n",
-            ifelse(zt$p < .001, "<0.001", sprintf("%.3f", zt$p))))
+z <- as.data.frame(cox.zph(aki$adj)$table)["ppi", , drop = FALSE]
+cat(sprintf("_Proportional-hazards check for the PPI term (cox.zph): p = %s._\n\n", pfmt(z$p)))
 ```
 
-# 4 Cumulative incidence of AKI
+## 3.2 PPI and the competing risk of death
 
-Cumulative incidence of AKI over two years for the whole cohort (death and end
-of creatinine follow-up treated as censoring).
+The same time-varying model with **death** as the outcome. If PPI initiation
+marks acute severe illness rather than nephrotoxicity, it should predict death
+about as strongly as it predicts AKI.
 
 ```{r}
-#| label: fig-cuminc
+#| label: tbl-aki-death
 #| echo: false
-#| fig-height: 4.2
-#| fig-cap: "Cumulative incidence of AKI within 730 days of ICI start (8,911 new-users)."
-km <- survfit(Surv(fu_days, ev) ~ 1, data = pt)
-data.frame(time = km$time, ci = 1 - km$surv) |>
-  ggplot(aes(time, ci)) +
-  geom_step(color = "#0B6E6D", linewidth = 0.9) +
-  scale_y_continuous(labels = scales::percent_format(accuracy = 1), limits = c(0, NA)) +
-  labs(x = "Days since ICI start", y = "Cumulative incidence of AKI") +
-  theme_minimal(base_size = 12)
+ppi_row(aki_dth, "Adjusted (outcome = death)") %>%
+  rename(`Cause-specific HR for death (95% CI)` = `HR (95% CI)`) %>% kable()
 ```
 
-# 5 CKD composite outcome (Kavita definition)
+## 3.3 Competing-risk cumulative incidence (death competing)
 
-Second outcome, using the **same CKD composite as the Kavita ICI-CKD project**:
-ESRD / kidney transplant after ICI, sustained (>=90 day) eGFR < 10, incident CKD
-(baseline eGFR >= 60 with a sustained > 30% drop to eGFR < 60), or CKD
-progression (baseline eGFR < 60 sustained). Exposure and covariates are exactly
-as in the AKI model above; only the outcome and its follow-up clock change.
+```{r}
+#| label: fig-aki-cif
+#| echo: false
+#| fig-height: 4.2
+#| fig-cap: "Aalen-Johansen cumulative incidence of AKI with death as a competing event, whole cohort. Unlike a 1-KM curve, this does not over-count AKI by ignoring the competing deaths."
+ggplot(aj_cif(pt$status_aki, pt$time_aki, "AKI"), aes(time, cif, color = state)) +
+  geom_step(linewidth = 0.9) +
+  scale_color_manual(values = c("AKI" = "#0B6E6D", "Death" = "#8a4b0f")) +
+  scale_y_continuous(labels = scales::percent_format(accuracy = 1), limits = c(0, NA)) +
+  labs(x = "Days since ICI start", y = "Cumulative incidence", color = NULL) +
+  theme_minimal(base_size = 12) + theme(legend.position = "top")
+```
 
-**Components contributing to the composite (new-user cohort):**
+# 4 CKD composite (Kavita definition)  -  2026-12-10
+
+Same models, outcome = the Kavita CKD composite (ESRD/transplant after ICI,
+sustained eGFR < 10, incident CKD, or CKD progression).
+
+```{r}
+#| label: ckd-models
+#| echo: false
+ckd     <- cs_models(cp_ckd)
+ckd_dth <- cs_death(pt$status_ckd, pt$time_ckd)
+```
+
+**CKD composite components:**
 
 ```{r}
 #| label: tbl-ckd-components
@@ -214,84 +238,69 @@ as in the AKI model above; only the outcome and its follow-up clock change.
 kable(QC$ckd_components)
 ```
 
-**Person-time and crude CKD rate by time-varying PPI state:**
-
-```{r}
-#| label: tbl-ckd-person-time
-#| echo: false
-kable(QC$person_time_ckd)
-```
-
-```{r}
-#| label: ckd-cox
-#| echo: false
-cpc <- cp_ckd %>%
-  label_covars() %>%
-  mutate(PPI = factor(if_else(ppi == 1, "On PPI", "Not on PPI"), c("Not on PPI", "On PPI")))
-
-mc_crude <- coxph(Surv(tstart, tstop, event) ~ PPI, data = cpc)
-mc_adj   <- coxph(Surv(tstart, tstop, event) ~ PPI + age_ici + Sex + Race +
-                    Diabetes + Hypertension + eGFR_CRE_baseline, data = cpc)
-nc_pt <- dplyr::n_distinct(cpc$id); nc_ev <- sum(cpc$event)
-```
-
-**The PPI effect on CKD composite (On PPI vs Not on PPI), unadjusted and adjusted:**
+## 4.1 Cause-specific time-varying Cox for CKD composite
 
 ```{r}
 #| label: tbl-ckd-effect
 #| echo: false
-bind_rows(
-  broom::tidy(mc_crude, exponentiate = TRUE, conf.int = TRUE) %>%
-    filter(grepl("PPI", term)) %>% mutate(model = "Unadjusted"),
-  broom::tidy(mc_adj, exponentiate = TRUE, conf.int = TRUE) %>%
-    filter(grepl("PPI", term)) %>% mutate(model = "Adjusted")
-) %>%
-  transmute(Model = model,
-            `HR for CKD composite (95% CI)` =
-              sprintf("%.2f (%.2f-%.2f)", estimate, conf.low, conf.high),
-            p = ifelse(p.value < .001, "<0.001", sprintf("%.3f", p.value))) %>%
-  kable()
+bind_rows(ppi_row(ckd$crude, "Unadjusted"), ppi_row(ckd$adj, "Adjusted")) %>%
+  rename(`Cause-specific HR for CKD (95% CI)` = `HR (95% CI)`) %>% kable()
 ```
 
-Full adjusted model — every covariate:
+**Full adjusted model  -  every covariate:**
 
 ```{r}
-#| label: tbl-ckd-cox-full
+#| label: tbl-ckd-full
 #| echo: false
-tbl_regression(mc_adj, exponentiate = TRUE,
-               label = list(age_ici ~ "Age at ICI start (per year)",
-                            eGFR_CRE_baseline ~ "Baseline eGFR (per mL/min/1.73 m2)")) %>%
+tbl_regression(ckd$adj, exponentiate = TRUE, label = LAB) %>%
   modify_header(estimate ~ "**HR**") %>%
-  modify_caption(sprintf(
-    "**Table 3. Multivariable time-varying Cox model for the CKD composite.** %s patients, %s CKD events over %s person-years.",
-    format(nc_pt, big.mark = ","), format(nc_ev, big.mark = ","),
-    format(QC$cohort_ckd$person_years, big.mark = ",")))
+  modify_caption(sprintf("**Table 3. Cause-specific time-varying Cox for the CKD composite.** %s CKD events.",
+                         format(sum(cp_ckd$event), big.mark=",")))
 ```
 
 ```{r}
-#| label: ckd-ph-check
+#| label: ckd-ph
 #| echo: false
 #| output: asis
-zc  <- cox.zph(mc_adj)
-zct <- as.data.frame(zc$table)["PPI", , drop = FALSE]
-cat(sprintf("_Proportional-hazards check for the PPI term (cox.zph): p = %s._\n\n",
-            ifelse(zct$p < .001, "<0.001", sprintf("%.3f", zct$p))))
+zc <- as.data.frame(cox.zph(ckd$adj)$table)["ppi", , drop = FALSE]
+cat(sprintf("_Proportional-hazards check for the PPI term (cox.zph): p = %s._\n\n", pfmt(zc$p)))
 ```
 
-**Cumulative incidence of the CKD composite:**
+## 4.2 PPI and the competing risk of death
 
 ```{r}
-#| label: fig-ckd-cuminc
+#| label: tbl-ckd-death
+#| echo: false
+ppi_row(ckd_dth, "Adjusted (outcome = death)") %>%
+  rename(`Cause-specific HR for death (95% CI)` = `HR (95% CI)`) %>% kable()
+```
+
+## 4.3 Competing-risk cumulative incidence (death competing)
+
+```{r}
+#| label: fig-ckd-cif
 #| echo: false
 #| fig-height: 4.2
-#| fig-cap: "Cumulative incidence of the CKD composite within 730 days of ICI start (8,911 new-users; death and end of creatinine follow-up treated as censoring)."
-kmc <- survfit(Surv(fu_ckd, ev_ckd) ~ 1, data = pt)
-data.frame(time = kmc$time, ci = 1 - kmc$surv) |>
-  ggplot(aes(time, ci)) +
-  geom_step(color = "#8a4b0f", linewidth = 0.9) +
+#| fig-cap: "Aalen-Johansen cumulative incidence of the CKD composite with death as a competing event, whole cohort."
+ggplot(aj_cif(pt$status_ckd, pt$time_ckd, "CKD"), aes(time, cif, color = state)) +
+  geom_step(linewidth = 0.9) +
+  scale_color_manual(values = c("CKD" = "#0B6E6D", "Death" = "#8a4b0f")) +
   scale_y_continuous(labels = scales::percent_format(accuracy = 1), limits = c(0, NA)) +
-  labs(x = "Days since ICI start", y = "Cumulative incidence of CKD composite") +
-  theme_minimal(base_size = 12)
+  labs(x = "Days since ICI start", y = "Cumulative incidence", color = NULL) +
+  theme_minimal(base_size = 12) + theme(legend.position = "top")
+```
+
+# 5 Summary  -  the outcome beside its competing death  -  2026-12-10
+
+```{r}
+#| label: tbl-summary
+#| echo: false
+hr <- function(m) { s <- summary(m)$conf.int["ppi", ]; sprintf("%.2f (%.2f-%.2f)", s[1], s[3], s[4]) }
+tibble(
+  Outcome = c("AKI", "CKD composite"),
+  `Adjusted cause-specific HR for the outcome` = c(hr(aki$adj), hr(ckd$adj)),
+  `Adjusted cause-specific HR for death`       = c(hr(aki_dth), hr(ckd_dth))) %>%
+  kable(caption = "PPI initiation predicts death nearly as strongly as it predicts AKI, and more strongly than it predicts the CKD composite relative to its own baseline; the signature of a severity marker rather than a direct nephrotoxin.")
 ```
 
 ```{r}
