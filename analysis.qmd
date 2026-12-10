@@ -75,7 +75,7 @@ LAB <- list(age_ici ~ "Age at ICI start (per year)", male ~ "Male sex", Race ~ "
   cirrhosis ~ "Cirrhosis", ace_arb ~ "ACE-I / ARB", diu ~ "Diuretic", steroids ~ "Steroids",
   statins ~ "Statins", smoking ~ "Smoking", nephrotoxic_chemo ~ "Concurrent nephrotoxic chemo",
   eGFR_CRE_baseline ~ "Baseline eGFR (per mL/min/1.73 m2)", ICI_Class ~ "ICI class",
-  cancer_group ~ "Cancer group", ppi ~ "PPI (time-varying)")
+  ppi ~ "PPI (time-varying)")
 ```
 
 ```{r}

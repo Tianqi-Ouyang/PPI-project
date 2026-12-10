@@ -273,10 +273,11 @@ coh <- coh %>%
     Race = factor(Race, levels = c("White","Black","Asian","Other/Unknown"))
   )
 
-## The adjustment set, referenced by every downstream model.
+## The adjustment set, referenced by every downstream model. (Cancer group is
+## still derived above for Table 1, but is NOT in the model adjustment.)
 ADJ_VARS <- c("age_ici","male","Race","dm","htn","cad","cirrhosis","ace_arb","diu",
               "steroids","statins","smoking","nephrotoxic_chemo","eGFR_CRE_baseline",
-              "ICI_Class","cancer_group")
+              "ICI_Class")
 ```
 
 ---
